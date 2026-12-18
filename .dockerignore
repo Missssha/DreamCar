@@ -1,0 +1,12 @@
+.venv*
+.git
+.pytest_cache
+.test*
+__pycache__
+*.pyc
+instance
+tests
+docs
+*.sqlite3
+.env
+model-cache
