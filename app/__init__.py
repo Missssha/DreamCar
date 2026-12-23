@@ -91,6 +91,4 @@ def create_app(config: dict[str, Any] | None = None) -> FastAPI:
 
     from .controllers import router
     app.include_router(router)
-    from .ai import router as ai_router
-    app.include_router(ai_router)
     return app

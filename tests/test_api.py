@@ -91,68 +91,8 @@ def test_admin_catalog_and_users_permissions(app):
     assert admin.put('/api/admin/catalog', json={'cars':[]}, headers=headers).status_code == 400
 
 
-def test_ai_uses_private_saved_ranking_and_streams(app, monkeypatch):
-    import json
-    from types import SimpleNamespace
-    import app.ai as ai
-    recorded = {}
 
-    class FakeStream:
-        def __aiter__(self):
-            async def parts():
-                for token in ('**Skoda', ' Octavia**'):
-                    yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=token))])
-            return parts()
-
-    class FakeClient:
-        def __init__(self, **kwargs):
-            self.chat = SimpleNamespace(completions=self)
-        async def create(self, **kwargs):
-            recorded.update(kwargs)
-            return FakeStream()
-        async def close(self):
-            pass
-
-    monkeypatch.setattr(ai, 'AsyncOpenAI', FakeClient)
-    user, other = TestClient(app), TestClient(app)
-    headers, other_headers = register(user, 'ai_user'), register(other, 'ai_other')
-    run = user.post('/api/calculate', json={'scenario':demo()}, headers=headers).json()['run_id']
-    body = {'run_id':run, 'messages':[{'role':'user','content':'Что выбрать?'}]}
-    assert other.post('/api/ai/chat', json=body, headers=other_headers).status_code == 404
-    reply = user.post('/api/ai/chat', json=body, headers=headers)
-    assert reply.status_code == 200 and 'Skoda' in reply.text and '"done":true' in reply.text
-    context = json.loads(recorded['messages'][0]['content'].split('Данные расчёта: ',1)[1])
-    assert len(context['ранжирование']) == 10
-    assert context['ранжирование'][0]['автомобиль'] == 'Skoda Octavia 1.4 AT'
-    assert recorded['stream'] is True
-
-
-def test_ai_accepts_long_generated_answer_and_limits_history(app, monkeypatch):
-    from types import SimpleNamespace
-    import app.ai as ai
-    recorded = {}
-    class FakeStream:
-        def __aiter__(self):
-            async def parts():
-                yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content='Подойдёт седан.'))])
-            return parts()
-    class FakeClient:
-        def __init__(self, **kwargs):
-            self.chat = SimpleNamespace(completions=self)
-        async def create(self, **kwargs):
-            recorded.update(kwargs)
-            return FakeStream()
-        async def close(self):
-            pass
-    monkeypatch.setattr(ai, 'AsyncOpenAI', FakeClient)
+def test_removed_ai_endpoint_is_not_registered(app):
     client = TestClient(app)
-    headers = register(client, 'long_reply')
-    run = client.post('/api/calculate', json={'scenario': demo()}, headers=headers).json()['run_id']
-    messages = [{'role':'user','content':'Сравни машины'}, {'role':'assistant','content':'Описание. ' * 350}, {'role':'user','content':'Что подойдёт дедушке?'}]
-    response = client.post('/api/ai/chat', json={'run_id':run,'messages':messages}, headers=headers)
-    assert response.status_code == 200 and 'done' in response.text
-    assert recorded['max_tokens'] == 1024
-    assert len(recorded['messages'][-2]['content']) == 1200
-    assert recorded['messages'][-1]['content'] == messages[-1]['content']
-    messages[-1]['content'] = 'а' * 2001
-    assert client.post('/api/ai/chat', json={'run_id':run,'messages':messages}, headers=headers).status_code == 400
+    register(client, 'no_ai')
+    assert client.get('/api/ai/chat').status_code == 404

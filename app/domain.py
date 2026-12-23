@@ -1,12 +1,10 @@
-"""Pure domain: exact finite binary lexicographic goal programming.
-
-x_j in {0,1}, sum(x_j)=1. Enumerating each car enumerates ALL feasible
-decision vectors. Fractions prevent epsilon ties from changing priority order.
-"""
+"""Проверка данных и лексикографический подбор автомобилей с Pyomo."""
 from typing import Any
 from fractions import Fraction
 import math
 from pathlib import Path
+from .pyomo_optimizer import optimize
+from .deviations import deviations, contribution
 
 CRITERIA = [
     ('price', 'Цена', '₽', 0, 1000000000, 'le', 2500000, 1, 500000),
@@ -112,29 +110,15 @@ def validate(data: Any) -> dict[str, Any]:
     return dict(title=title, reference_year=int(reference_year), filters=clean_filters, goals=clean_goals, cars=clean_cars)
 
 
-def F(value: int | float) -> Fraction:
-    """Представляет число точной дробью для сравнения без ошибок округления."""
-    return Fraction(str(value))
-
-
-def deviations(value: int | float, goal: dict[str, Any]) -> tuple[Fraction, Fraction, Fraction]:
-    """Вычисляет отрицательное и положительное отклонения и взвешенный штраф."""
-    """f(x) + d_minus - d_plus = target; penalize only unwanted side."""
-    delta = F(value) - F(goal['target'])
-    minus, plus = max(-delta, 0), max(delta, 0)
-    penalty = plus if goal['direction'] == 'le' else minus if goal['direction'] == 'ge' else minus + plus
-    return minus, plus, penalty
-
-
 def solve(data: dict[str, Any]) -> dict[str, Any]:
     """Сравнивает допустимые автомобили по приоритетам целей слева направо."""
     data = validate(data)
     goals = data['goals']
     active = [g for g in goals if not g['hard'] and g['weight'] > 0]
     levels = sorted({g['priority'] for g in active})
-    rows, excluded = [], []
+    cars, excluded = [], []
     for car in data['cars']:
-        details, reasons = [], []
+        reasons = []
         if not car['selected']:
             reasons.append('Не выбран для сравнения')
         for field, value in data['filters'].items():
@@ -144,37 +128,36 @@ def solve(data: dict[str, Any]) -> dict[str, Any]:
                 continue
             if value and car[field] != value:
                 reasons.append({'brand':'Фильтр марки', 'body':'Фильтр кузова', 'transmission':'Фильтр коробки'}[field])
-        vector = {p: Fraction(0) for p in levels}
+        # Сохраняем причины исключения для интерфейса до запуска решателя.
         for g in goals:
-            minus, plus, penalty = deviations(car['values'][g['key']], g)
-            contribution = penalty * F(g['weight']) / F(g['scale']) if not g['hard'] else Fraction(0)
-            details.append(dict(key=g['key'], value=car['values'][g['key']],
-                target=g['target'], minus=float(minus), plus=float(plus),
-                penalty=float(penalty), contribution=float(contribution),
-                hard=g['hard'], weight=g['weight'], priority=g['priority']))
-            if g['hard'] and penalty > 0:
+            if g['hard'] and deviations(car['values'][g['key']], g)[2] > 0:
                 reasons.append(g['key'])
-            if not g['hard'] and g['weight'] > 0:
-                vector[g['priority']] += contribution
         if reasons:
             excluded.append(dict(name=car['name'], reasons=reasons))
         else:
-            rows.append(dict(name=car['name'], details=details,
-                             exact=tuple(vector[p] for p in levels)))
-    if not rows:
+            cars.append(car)
+    if not cars:
         return dict(status='infeasible', winners=[], ranking=[], stages=[],
                     excluded=excluded, levels=levels,
                     message='Нет автомобилей, соответствующих выбору, фильтрам и жёстким ограничениям. Измените условия или данные.')
-    # Each stage freezes the exact optimum of all previous levels by keeping
-    # only their minimizers. This is equivalent to sequential constrained solves.
-    remaining = list(rows)
-    stages = []
-    for i, p in enumerate(levels):
-        optimum = min(r['exact'][i] for r in remaining)
-        before = len(remaining)
-        remaining = [r for r in remaining if r['exact'][i] == optimum]
-        stages.append(dict(priority=p, optimum=float(optimum), exact=str(optimum),
-            before=before, after=len(remaining), survivors=[r['name'] for r in remaining]))
+    stages, remaining = optimize(cars, goals)
+
+    # После оптимизации строим полный рейтинг, включая проигравшие автомобили.
+    rows = []
+    for car in cars:
+        details = []
+        vector = {p: Fraction(0) for p in levels}
+        for g in goals:
+            minus, plus, penalty = deviations(car['values'][g['key']], g)
+            term = contribution(car['values'][g['key']], g)
+            details.append(dict(key=g['key'], value=car['values'][g['key']],
+                target=g['target'], minus=float(minus), plus=float(plus),
+                penalty=float(penalty), contribution=float(term),
+                hard=g['hard'], weight=g['weight'], priority=g['priority']))
+            if not g['hard'] and g['weight'] > 0:
+                vector[g['priority']] += term
+        rows.append(dict(name=car['name'], details=details,
+                         exact=tuple(vector[p] for p in levels)))
     rows.sort(key=lambda r: r['exact'])
     rank, previous = 0, None
     for i, r in enumerate(rows):
